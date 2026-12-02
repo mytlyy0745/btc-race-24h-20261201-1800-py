@@ -17,10 +17,17 @@ an unseen 24h window rather than to squeeze the dev window.
     - hard stop: close 250 bps below the entry price.
 
   Kill-switch (drawdown throttle, hard floor): after any losing round trip
-  (position value below its cost at the exit decision) the bot stops
-  trading for the rest of the window. One bad trade is information; a
-  second one in a regime the strategy misreads is how a -2% day becomes
-  -5%. Max drawdown on the dev window is 1.94%.
+  (realised proceeds below the entry cost, measured on the fill report,
+  not on a mark) the bot stops trading for the rest of the window. One
+  bad trade is information; a second one in a regime the strategy
+  misreads is how a -2% day becomes -5%. Max drawdown on the dev window
+  is 1.94%.
+
+  Order handling: every order carries an explicit client id, and the
+  next batch's fill report is what confirms it. A rejected order never
+  counts as a trade (no trip, no loss, no cooldown) and never blocks a
+  later attempt; a filled sell is what finalises the round trip, priced
+  from its own fill report.
 
   Costs: every round trip pays ~4 bps fee + 2 bps slippage + ~14 bps of
   constant-product impact at full size on this pool (~40 bps total), so
@@ -61,14 +68,15 @@ class Bot:
         self.ema = None           # float EMA(EMA_SPAN) of closes
         self.ema_warm = []        # closes collected while seeding the EMA
         self.peak = 0             # highest close since entry (int)
-        self.entry_px = 0         # close at the entry decision (int)
-        self.entry_cost = 0       # cost basis of the open position (quote units)
+        self.entry_px = 0         # fill price of the open position (int)
+        self.entry_cost = 0       # cash outlay of the open position (quote units)
         self.last_exit_seq = -10 ** 9
         self.trips = 0
         self.losses = 0           # losing round trips so far (kill-switch)
         self.entered_once = False
-        self.pending_buy = False
-        self.pending_sell = False
+        self.pending_buy = None   # client id of an unconfirmed buy, else None
+        self.pending_sell = None  # client id of an unconfirmed sell, else None
+        self.next_id = 1
 
     def push(self, close):
         """Fold one close into the indicator state (causal: uses only this bar and earlier)."""
@@ -93,22 +101,52 @@ class Bot:
         for bar in batch["bars"]:
             if bar["symbol"] == SYMBOL:
                 self.push(int(bar["c"]))
+        self._confirm_fills(batch.get("fills") or [], state.seq)
         if state.warming_up:
             return []
 
         held = state.positions.get(SYMBOL)
-        # Confirm pending orders against the reported account.
-        if self.pending_buy and held is not None:
-            self.pending_buy = False
-        if self.pending_sell and held is None:
-            self.pending_sell = False
-            self.last_exit_seq = state.seq
-
         if held is not None:
             return self._maybe_exit(state, held)
-        if self.pending_buy:
-            return []  # buy sent last batch, fill not yet reported; do not double up
+        if self.pending_buy is not None:
+            return []  # buy sent, fill not yet reported; do not double up
         return self._maybe_enter(state)
+
+    def _confirm_fills(self, fills, seq):
+        """Fold the previous batch's fill report in: only a filled order
+        counts. A rejected order is rolled back as if never sent."""
+        for f in fills:
+            if f["symbol"] != SYMBOL:
+                continue
+            cid = f["client_id"]
+            if cid == self.pending_buy:
+                self.pending_buy = None
+                if f["status"] == "filled":
+                    # Exact entry cost: notional plus the fee paid.
+                    self.entry_cost = int(f["notional_quote_units"]) + int(f["fee_quote_units"])
+                    self.entry_px = int(f["price"])
+                    if int(f["price"]) > self.peak:
+                        self.peak = int(f["price"])
+                else:
+                    # Buy never happened: the entry attempt is void.
+                    self.entered_once = False
+                    self.peak = 0
+                    self.entry_px = 0
+                    self.entry_cost = 0
+            elif cid == self.pending_sell:
+                self.pending_sell = None
+                if f["status"] == "filled":
+                    # Exact round-trip PnL: proceeds net of fee minus cost.
+                    proceeds = int(f["notional_quote_units"]) - int(f["fee_quote_units"])
+                    if proceeds < self.entry_cost:
+                        self.losses += 1
+                    self.trips += 1
+                    self.last_exit_seq = seq
+                    self.entry_cost = 0
+                    self.entry_px = 0
+                    self.peak = 0
+                # A rejected sell changes nothing: the position is still
+                # open and the exit is re-decided from the live price.
 
     def _maybe_exit(self, state, held):
         close = self.closes[-1]
@@ -117,13 +155,14 @@ class Bot:
         trail_px = self.peak - self.peak * TRAIL_BPS // 10000
         hard_px = self.entry_px - self.entry_px * HARD_BPS // 10000
         if close < trail_px or close < hard_px:
-            # Losing round trip? Mark at the exit decision (fill lands within
-            # ~a bar of this price, so the sign is the same bar noise aside).
-            if state.value(SYMBOL, held.qty) < held.cost:
-                self.losses += 1
-            self.trips += 1
-            self.pending_sell = True
+            # Counting happens only when the fill report confirms the
+            # sell, so a rejected sell can be re-sent without double
+            # counting the trip or the loss.
+            cid = "s%d" % self.next_id
+            self.next_id += 1
+            self.pending_sell = cid
             return [{"side": "sell", "symbol": SYMBOL, "qty": held.qty,
+                     "client_id": cid,
                      "max_slippage_bps": MAX_SLIPPAGE_BPS}]
         return []
 
@@ -157,11 +196,13 @@ class Bot:
             return []
         self.peak = close
         self.entry_px = close
-        self.entry_cost = amount
         self.entered_once = True
-        self.pending_buy = True
+        cid = "b%d" % self.next_id
+        self.next_id += 1
+        self.pending_buy = cid
         return [{"side": "buy", "symbol": SYMBOL,
                  "notional_quote_units": amount,
+                 "client_id": cid,
                  "max_slippage_bps": MAX_SLIPPAGE_BPS}]
 
 
